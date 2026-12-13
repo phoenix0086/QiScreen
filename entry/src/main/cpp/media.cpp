@@ -45,7 +45,7 @@ void MediaDecoder::PrepareAvc(OHNativeWindow *window, int width, int height) {
     if (!window || codec_) return;
     const int64_t begin = MonotonicUs();
     // Nothing is submitted until the actual stream confirms dimensions and codec.
-    if (!ConfigureVideo(window, width, height, false, true) || !RunCodec(true)) return;
+    if (!StartVideoCodec(window, width, height, false, true)) return;
     preparedWindow_ = window;
     preparedWidth_ = width;
     preparedHeight_ = height;
@@ -61,7 +61,7 @@ bool MediaDecoder::StartVideo(OHNativeWindow *window, int width, int height, boo
     if (!reuse) {
         StopLocked();
         if (!window || width < 16 || height < 16 || width > 4096 || height > 4096) return false;
-        if (!ConfigureVideo(window, width, height, hevc, false)) return false;
+        if (!StartVideoCodec(window, width, height, hevc, false)) return false;
     }
     preparedWindow_ = nullptr;
     const int64_t wait = MonotonicUs() - begin;
@@ -76,7 +76,7 @@ bool MediaDecoder::StartVideo(OHNativeWindow *window, int width, int height, boo
     return true;
 }
 
-bool MediaDecoder::ConfigureVideo(OHNativeWindow *window, int width, int height, bool hevc, bool speculative) {
+bool MediaDecoder::StartVideoCodec(OHNativeWindow *window, int width, int height, bool hevc, bool speculative) {
     const char *mime = hevc ? OH_AVCODEC_MIMETYPE_VIDEO_HEVC : OH_AVCODEC_MIMETYPE_VIDEO_AVC;
     auto *cap = OH_AVCodec_GetCapabilityByCategory(mime, false, HARDWARE);
     if (!cap || !OH_AVCapability_IsVideoSizeSupported(cap, width, height)) {
@@ -98,9 +98,11 @@ bool MediaDecoder::ConfigureVideo(OHNativeWindow *window, int width, int height,
         OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY, 1);
     OH_AVFormat_SetIntValue(format, OH_MD_KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024);
     OH_NativeWindow_NativeWindowSetScalingModeV2(window, OH_SCALING_MODE_SCALE_FIT_V2);
-    const bool ok = ConfigureCodec(format, window, speculative);
+    const bool configured = ConfigureCodec(format, window, speculative);
     OH_AVFormat_Destroy(format);
-    return ok;
+    // A configured decoder does not accept frames. Both the speculative and the
+    // negotiated paths must start the codec and its feeder exactly once.
+    return configured && RunCodec(speculative);
 }
 
 bool MediaDecoder::StartAudio(uint8_t ct) {

@@ -59,7 +59,7 @@ private:
     struct Input { uint32_t index; OH_AVBuffer *buffer; };
     struct Packet { std::vector<uint8_t> bytes; int64_t pts, receivedUs, captureUs; };
     struct Flight { int64_t pts, receivedUs, submittedUs, captureUs; };
-    bool ConfigureVideo(OHNativeWindow *window, int width, int height, bool hevc, bool speculative);
+    bool StartVideoCodec(OHNativeWindow *window, int width, int height, bool hevc, bool speculative);
     bool ConfigureCodec(OH_AVFormat *format, OHNativeWindow *window, bool speculative = false);
     bool RunCodec(bool speculative = false);
     OHNativeWindow *preparedWindow_ = nullptr;
