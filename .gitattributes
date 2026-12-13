@@ -1,0 +1,2 @@
+# Omit OpenSSL upstream PKCS#12 test fixtures from distributed source archives.
+third_party/openssl/test/**/*.p12 export-ignore

@@ -8,6 +8,7 @@ export interface ReceiverStatus {
   ready: boolean;
   listening: boolean;
   streaming: boolean;
+  connecting: boolean;
   frames: number;
   dropped: number;
   audioFrames: number;
@@ -27,6 +28,7 @@ export interface ReceiverStatus {
   queuedFrames: number;
   ntpRttMs: number;
   decodedFrames: number;
+  directFrames: number;
   skippedFrames: number;
   touchVersion: number;
   videoCodec: string;
@@ -39,7 +41,8 @@ export interface ReceiverStatus {
   viewPanX: number;
   viewPanY: number;
 }
-export const start: (name: string, filesDir: string, width: number, height: number, fps: number, highQuality: boolean) => Promise<boolean>;
+export const start: (name: string, filesDir: string, width: number, height: number, fps: number, highQuality: boolean, legacyPairing?: boolean) => Promise<boolean>;
+export const refreshDiscovery: () => boolean;
 export const stop: () => Promise<boolean>;
 export const status: () => ReceiverStatus;
 export const setStateCallback: (callback: ((viewOnly: boolean) => void) | null) => void;

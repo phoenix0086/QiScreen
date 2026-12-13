@@ -922,6 +922,13 @@ raop_handler_setup(raop_conn_t *conn,
         }
         conn->raop_ntp = raop_ntp_init(raop->logger, &raop->callbacks, remote,
                                        conn->remotelen, (unsigned short) timing_rport, &time_protocol);
+        if (!conn->raop_ntp) {
+            logger_log(raop->logger, LOGGER_ERR, "Timing session initialization failed");
+            http_response_set_disconnect(response, 1);
+            plist_free(res_root_node);
+            plist_free(req_root_node);
+            return;
+        }
         raop_ntp_start(conn->raop_ntp, &timing_lport);
         conn->raop_rtp = raop_rtp_init(raop->logger, &raop->callbacks, conn->raop_ntp,
                                        remote, conn->remotelen, aeskey, aesiv);

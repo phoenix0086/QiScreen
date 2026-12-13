@@ -60,3 +60,33 @@ set_tests_properties(pcm_ring_and_ui_event_priority PROPERTIES TIMEOUT 15)
 
 add_test(NAME mirror_invalid_payload_length COMMAND mirror_lifecycle_tests oversize)
 set_tests_properties(mirror_invalid_payload_length PROPERTIES TIMEOUT 10)
+
+add_executable(frame_buffer_pool_tests frame_buffer_pool_tests.cpp)
+target_include_directories(frame_buffer_pool_tests PRIVATE "${ROOT}/entry/src/main/cpp")
+add_test(NAME compressed_frame_buffer_reuse COMMAND frame_buffer_pool_tests)
+set_tests_properties(compressed_frame_buffer_reuse PROPERTIES TIMEOUT 10)
+
+add_executable(worker_wake_tests worker_wake_tests.cpp)
+target_link_libraries(worker_wake_tests PRIVATE protocol_test)
+add_test(NAME silent_clock_restart COMMAND worker_wake_tests clock)
+add_test(NAME idle_discovery_restart COMMAND worker_wake_tests discovery)
+set_tests_properties(silent_clock_restart idle_discovery_restart PROPERTIES TIMEOUT 10)
+
+add_executable(mirror_packet_tests mirror_packet_tests.cpp)
+target_link_libraries(mirror_packet_tests PRIVATE protocol_test)
+add_test(NAME video_packet_reuse_and_framing COMMAND mirror_packet_tests)
+add_test(NAME synchronized_media_timestamps COMMAND worker_wake_tests sync)
+add_test(NAME idle_audio_control_restart COMMAND worker_wake_tests audio)
+add_test(NAME discovery_name_limits COMMAND connection_regressions names)
+set_tests_properties(synchronized_media_timestamps idle_audio_control_restart PROPERTIES TIMEOUT 10)
+
+add_executable(mirror_stream_tests mirror_stream_tests.cpp)
+target_link_libraries(mirror_stream_tests PRIVATE protocol_test)
+add_test(NAME fragmented_video_stream COMMAND mirror_stream_tests)
+set_tests_properties(fragmented_video_stream PROPERTIES TIMEOUT 10)
+
+add_executable(discovery_tests discovery_tests.cpp)
+target_include_directories(discovery_tests PRIVATE "${ROOT}/entry/src/main/cpp")
+target_link_libraries(discovery_tests PRIVATE protocol_test)
+add_test(NAME lan_pairing_capabilities COMMAND discovery_tests features)
+add_test(NAME bounded_mdns_announcements COMMAND discovery_tests schedule)

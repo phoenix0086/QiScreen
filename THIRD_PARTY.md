@@ -25,3 +25,10 @@
 连接生命周期适配：`lib/httpd.c` 增加非阻塞唤醒管道，使 Unix 平台停止监听时无需等待 select 超时；显式初始化／释放互斥锁和唤醒描述符，并确保已退出的工作线程被回收。对应回归测试包含空闲停止和重复创建后的描述符检查。
 
 1.3.0 生命周期适配：`raop_rtp_mirror.c` 正常 EOF 关闭流套接字，中断时释放未完成视频包，限制分配大小；`raop_rtp_mirror.c`、`raop_rtp.c`、`raop_ntp.c` 以 joined 而非 running 判断是否需要回收工作线程。视频线程不再自行回收自身。原版权和许可证声明保留。
+
+
+1.3.8 针对 UxPlay 内置服务发现、时钟和媒体传输做了以下本地修改。
+
+- `lib/mdnsd/` 和 `lib/dnssd.h` 同时发布屏幕和音频服务，增加发现重试、网卡变化处理和手动刷新。
+- `lib/worker_wake.h`、`lib/raop*.c` 和 `lib/httpd.c` 支持可中断等待和低延迟控制消息。应用可通过 UxPlay 接口配置是否声明旧版配对能力。
+- `lib/mirror_buffer.c`、`lib/mirror_packet.h`、`lib/raop.h`、`lib/raop_handlers.h` 和 `lib/byteutils.c` 优化媒体缓冲复用、解码预备、时间戳和边界处理。

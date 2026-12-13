@@ -38,6 +38,14 @@ static void Query(unsigned short port) {
     send(fd,q,strlen(q),0);char result[128]{};int count=recv(fd,result,sizeof(result)-1,0);close(fd);
     Require(count>=15 && !strncmp(result,"RTSP/1.0 200 OK",15),"real RTSP response");
 }
+static void ReceiverNames() {
+    using qiscreen::ValidReceiverName;
+    Require(ValidReceiverName("栖屏") && ValidReceiverName(std::string(50, 'a')), "valid service label");
+    Require(!ValidReceiverName("") && !ValidReceiverName("a.b") && !ValidReceiverName(std::string("a\0b", 3)),
+            "no embedded DNS separators");
+    Require(!ValidReceiverName(std::string(51, 'b')) && !ValidReceiverName("一二三四五六七八九十一二三四五六七"),
+            "RAOP prefix must fit the UTF-8 DNS label");
+}
 static void LatestIntentWins() {
     qiscreen::LatestCommand gate; bool listening=false;
     auto oldStop=gate.Issue();auto newStart=gate.Issue();
@@ -104,6 +112,7 @@ int main(int argc,char **argv) {
         else if(!strcmp(argv[1],"fallback"))OccupiedPortFallback();
         else if(!strcmp(argv[1],"idle-stop"))IdleStopLatency();
         else if(!strcmp(argv[1],"resources"))NoWakeDescriptorLeak();
+        else if(!strcmp(argv[1],"names"))ReceiverNames();
         else throw std::runtime_error("unknown test");
         printf("PASS %s\n",argv[1]);return 0;
     } catch(const std::exception &e) { fprintf(stderr,"FAIL: %s\n",e.what());return 1; }

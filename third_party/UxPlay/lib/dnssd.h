@@ -61,6 +61,8 @@ void dnssd_error_text(int *error, const char *appname);
 DNSSD_API dnssd_t *dnssd_init(const char *name, int name_len, const char *hw_addr, int hw_addr_len, unsigned char pin_pw, int *error);
 
 DNSSD_API int dnssd_register_raop(dnssd_t *dnssd, unsigned short port);
+DNSSD_API void dnssd_refresh_mirror(dnssd_t *dnssd);
+DNSSD_API int dnssd_register_mirror(dnssd_t *dnssd, unsigned short port);
 DNSSD_API int dnssd_register_airplay(dnssd_t *dnssd, unsigned short port);
 
 DNSSD_API void dnssd_unregister_raop(dnssd_t *dnssd);

@@ -11,7 +11,8 @@ class Receiver {
 public:
     static Receiver &Instance();
     uint64_t NewCommand() { return commands_.Issue(); }
-    bool Start(const std::string &name, const std::string &filesDir, int width, int height, int fps, uint64_t command, bool highQuality);
+    bool Start(const std::string &name, const std::string &filesDir, int width, int height, int fps, uint64_t command, bool highQuality, bool legacyPairing);
+    bool RefreshDiscovery();
     bool Stop(uint64_t command);
     void SetSurface(OHNativeWindow *window);
     MediaStats stats;
@@ -24,7 +25,7 @@ private:
     Receiver() = default;
     void StopLocked();
     std::mutex lifecycle_, mediaStartMutex_;
-    bool acceptingMedia_ = false;
+    bool acceptingMedia_ = false, avcOnly_ = true;
     LatestCommand commands_;
     OHNativeWindow *window_ = nullptr;
     raop_t *raop_ = nullptr;

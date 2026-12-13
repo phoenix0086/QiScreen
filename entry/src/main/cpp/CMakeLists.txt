@@ -31,4 +31,4 @@ target_link_libraries(airplay PUBLIC crypto plist)
 add_library(qiscreen SHARED napi_init.cpp receiver.cpp media.cpp)
 target_compile_options(qiscreen PRIVATE -Wall -Wextra -Wno-deprecated-declarations)
 target_link_libraries(qiscreen PRIVATE airplay ace_napi.z ace_ndk.z hilog_ndk.z
-    native_media_vdec native_media_acodec native_media_core native_media_codecbase native_window ohaudio)
+    native_media_vdec native_media_acodec native_media_core native_media_codecbase native_window ohaudio qos)

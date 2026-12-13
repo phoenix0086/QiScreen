@@ -68,7 +68,7 @@ napi_value SetStateCallback(napi_env env, napi_callback_info info) {
 }
 struct Work {
     napi_async_work work{}; napi_deferred deferred{};
-    bool start = false, ok = false, highQuality = false;
+    bool start = false, ok = false, highQuality = false, legacyPairing = false;
     uint64_t command = 0;
     std::string name, filesDir;
     int width = 1920, height = 1080, fps = 60;
@@ -89,7 +89,7 @@ napi_value Enqueue(napi_env env, std::unique_ptr<Work> work) {
     napi_status status = napi_create_async_work(env, nullptr, label,
         [](napi_env, void *data) {
             auto *w = static_cast<Work *>(data);
-            if (w->start) w->ok = Receiver::Instance().Start(w->name, w->filesDir, w->width, w->height, w->fps, w->command, w->highQuality);
+            if (w->start) w->ok = Receiver::Instance().Start(w->name, w->filesDir, w->width, w->height, w->fps, w->command, w->highQuality, w->legacyPairing);
             else w->ok = Receiver::Instance().Stop(w->command);
         },
         [](napi_env env, napi_status, void *data) {
@@ -106,15 +106,21 @@ napi_value Enqueue(napi_env env, std::unique_ptr<Work> work) {
     work.release(); return promise;
 }
 napi_value Start(napi_env env, napi_callback_info info) {
-    size_t argc = 6; napi_value args[6]; napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    size_t argc = 7; napi_value args[7]; napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     auto work = std::make_unique<Work>(); work->start = true;
-    if (argc != 6 || !GetString(env, args[0], work->name) || !GetString(env, args[1], work->filesDir) ||
+    if ((argc != 6 && argc != 7) || !GetString(env, args[0], work->name) || !GetString(env, args[1], work->filesDir) ||
         napi_get_value_int32(env, args[2], &work->width) != napi_ok ||
         napi_get_value_int32(env, args[3], &work->height) != napi_ok || napi_get_value_int32(env, args[4], &work->fps) != napi_ok ||
-        napi_get_value_bool(env, args[5], &work->highQuality) != napi_ok) {
+        napi_get_value_bool(env, args[5], &work->highQuality) != napi_ok ||
+        (argc == 7 && napi_get_value_bool(env, args[6], &work->legacyPairing) != napi_ok)) {
         napi_throw_type_error(env, nullptr, "接收参数无效"); return nullptr;
     }
     return Enqueue(env, std::move(work));
+}
+napi_value RefreshDiscovery(napi_env env, napi_callback_info) {
+    napi_value result;
+    napi_get_boolean(env, Receiver::Instance().RefreshDiscovery(), &result);
+    return result;
 }
 napi_value Stop(napi_env env, napi_callback_info) { return Enqueue(env, std::make_unique<Work>()); }
 napi_value SetLowLatency(napi_env env, napi_callback_info info) {
@@ -168,12 +174,14 @@ napi_value ViewStatus(napi_env env,napi_callback_info) {
 napi_value Status(napi_env env, napi_callback_info) {
     auto &r = Receiver::Instance(); napi_value result; napi_create_object(env,&result);
     Bool(env,result,"ready",r.surfaceReady); Bool(env,result,"listening",r.listening);
-    Bool(env,result,"streaming",r.streaming && r.stats.firstFrameAtUs.load() > 0);
+    const bool videoActive = r.streaming.load();
+    const int64_t first = r.stats.firstFrameAtUs.load();
+    Bool(env,result,"streaming",videoActive && first > 0);
+    Bool(env,result,"connecting",videoActive && !first);
     Number(env,result,"frames",r.stats.frames); Number(env,result,"dropped",r.stats.dropped); Number(env,result,"audioFrames",r.stats.audioFrames);
     Number(env,result,"width",r.stats.width); Number(env,result,"height",r.stats.height); Number(env,result,"port",r.port);
     Number(env,result,"serviceReadyMs",r.stats.serviceReadyMs); Number(env,result,"decoderSetupMs",r.stats.decoderSetupMs);
     Number(env,result,"firstFrameMs",r.stats.firstFrameMs);
-    const int64_t first = r.stats.firstFrameAtUs.load();
     Number(env,result,"stateNotifyMs",first ? (qiscreen::MonotonicUs() - first) / 1000 : -1);
     Bool(env,result,"lowLatency",r.stats.lowLatency);
     String(env,result,"videoCodec",r.stats.hevc ? "H.265" : "H.264");
@@ -183,21 +191,23 @@ napi_value Status(napi_env env, napi_callback_info) {
     Number(env,result,"receivedFrames",r.stats.received);
     Number(env,result,"receivedBytes",r.stats.receivedBytes);
     WriteView(env,result);
-    const auto metrics = r.stats.Diagnostics();
+    const auto metrics = videoActive ? r.stats.Diagnostics() : qiscreen::PipelineDiagnostics{};
     Number(env,result,"queueP95Ms",metrics.queue.p95Ms); Number(env,result,"decodeP95Ms",metrics.decode.p95Ms);
     Number(env,result,"sourceAgeP95Ms",metrics.sourceAge.p95Ms);
     Number(env,result,"queuedFrames",r.stats.queuedFrames.load());
     Number(env,result,"ntpRttMs", r.stats.ntpRttUs.load() < 0 ? -1.0 : r.stats.ntpRttUs.load() / 1000.0);
     Number(env,result,"decodedFrames",r.stats.decoded); Number(env,result,"skippedFrames",r.stats.skippedOutputs);
+    Number(env,result,"directFrames",r.stats.directFrames);
     const int64_t now = qiscreen::MonotonicUs();
     int64_t last = r.stats.lastPerfLogUs.load();
     if (r.streaming && r.stats.decoded.load() && now - last >= 1000000 && r.stats.lastPerfLogUs.compare_exchange_strong(last,now)) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0xD004, "QiScreenPerf",
-            "mode=%{public}d received=%{public}llu decoded=%{public}llu shown=%{public}llu skipped=%{public}llu dropped=%{public}llu matched=%{public}llu bytes=%{public}llu queue=%{public}d peak=%{public}d queue_p95_ms=%{public}.3f decode_p95_ms=%{public}.3f source_age_p95_ms=%{public}.3f ntp_rtt_ms=%{public}.3f",
+            "mode=%{public}d received=%{public}llu decoded=%{public}llu shown=%{public}llu skipped=%{public}llu dropped=%{public}llu matched=%{public}llu bytes=%{public}llu queue=%{public}d peak=%{public}d direct=%{public}llu queue_p95_ms=%{public}.3f decode_p95_ms=%{public}.3f source_age_p95_ms=%{public}.3f ntp_rtt_ms=%{public}.3f",
             r.stats.lowLatency.load() ? 1 : 0, static_cast<unsigned long long>(r.stats.received.load()),
             static_cast<unsigned long long>(r.stats.decoded.load()), static_cast<unsigned long long>(r.stats.frames.load()),
             static_cast<unsigned long long>(r.stats.skippedOutputs.load()), static_cast<unsigned long long>(r.stats.dropped.load()),
             static_cast<unsigned long long>(r.stats.timingMatches.load()), static_cast<unsigned long long>(r.stats.receivedBytes.load()), r.stats.queuedFrames.load(), r.stats.queuePeak.load(),
+            static_cast<unsigned long long>(r.stats.directFrames.load()),
             metrics.queue.p95Ms, metrics.decode.p95Ms, metrics.sourceAge.p95Ms,
             r.stats.ntpRttUs.load() < 0 ? -1.0 : r.stats.ntpRttUs.load() / 1000.0);
     }
@@ -247,6 +257,7 @@ napi_value Init(napi_env env, napi_value exports) {
     }
     napi_property_descriptor properties[] = {
         {"start",nullptr,Start,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"refreshDiscovery",nullptr,RefreshDiscovery,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"stop",nullptr,Stop,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"viewStatus",nullptr,ViewStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"status",nullptr,Status,nullptr,nullptr,nullptr,napi_default,nullptr},

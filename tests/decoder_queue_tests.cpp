@@ -31,6 +31,16 @@ int main() {
         Check(queue.Depth() == 0 && queue.Push({{7},7}), "restart has no stale packets");
         Check(!queue.Push({{1,2,3,4,5},8}), "oversized packet rejected without eviction");
         queue.AddInput(13); Check(queue.Take(input,packet) && packet.id == 7, "oversize does not corrupt queued data");
-        queue.Stop(); puts("PASS: reference-safe bounded queue, producer/consumer shutdown, restart"); return 0;
+        queue.Stop(); queue.Clear(); queue.Start(4,64);
+        Check(!queue.TryTakeDirect(input), "direct path needs a free codec input");
+        queue.AddInput(20); Check(queue.TryTakeDirect(input) && input == 20, "idle queue hands input to producer");
+        queue.AddInput(21); Check(!queue.TryTakeDirect(input), "only one frame may be in submission");
+        queue.Done(); Check(queue.Push({{1},30}), "queued frame after direct submit");
+        queue.AddInput(22); Check(!queue.TryTakeDirect(input), "queued frames must not be overtaken");
+        Check(queue.Take(input,packet) && packet.id == 30 && input == 21, "consumer drains in order");
+        Check(!queue.TryTakeDirect(input), "consumer submission blocks overtaking");
+        queue.Done(); Check(queue.TryTakeDirect(input) && input == 22, "direct path resumes when idle");
+        queue.Done(); queue.Stop(); queue.AddInput(23); Check(!queue.TryTakeDirect(input), "stopped queue refuses direct submission");
+        queue.Stop(); puts("PASS: reference-safe bounded queue, ordered direct submit, producer/consumer shutdown, restart"); return 0;
     } catch (const std::exception &e) { fprintf(stderr,"FAIL: %s\n",e.what()); return 1; }
 }

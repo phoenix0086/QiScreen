@@ -23,6 +23,7 @@
 #include <stdbool.h>
 
 #include "raop_rtp.h"
+#include "worker_wake.h"
 #include "raop.h"
 #include "raop_buffer.h"
 #include "netutils.h"
@@ -90,6 +91,7 @@ struct raop_rtp_s {
     int flush;
     thread_handle_t thread;
     mutex_handle_t run_mutex;
+    worker_wake_t wake;
     /* MUTEX LOCKED VARIABLES END */
 
     /* Remote control and timing ports */
@@ -170,7 +172,8 @@ raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, raop_ntp_t *ntp, co
         free(raop_rtp);
         return NULL;
     }
-    if (raop_rtp_parse_remote(raop_rtp, remote, remotelen) < 0) {
+    if (raop_rtp_parse_remote(raop_rtp, remote, remotelen) < 0 || worker_wake_init(&raop_rtp->wake)) {
+        raop_buffer_destroy(raop_rtp->buffer);
         free(raop_rtp);
         return NULL;
     }
@@ -188,6 +191,7 @@ raop_rtp_destroy(raop_rtp_t *raop_rtp)
 {
     if (raop_rtp) {
         raop_rtp_stop(raop_rtp);
+        worker_wake_destroy(&raop_rtp->wake);
         MUTEX_DESTROY(raop_rtp->run_mutex);
         raop_buffer_destroy(raop_rtp->buffer);
         free(raop_rtp->metadata);
@@ -400,7 +404,7 @@ raop_rtp_thread_udp(void *arg)
 {
     raop_rtp_t *raop_rtp = arg;
     unsigned char packet[RAOP_PACKET_LEN];
-    unsigned int packetlen = 0;
+    int packetlen = 0;
     struct sockaddr_storage saddr = {0};
     socklen_t saddrlen = 0;
     bool got_remote_control_saddr = false;
@@ -435,39 +439,14 @@ raop_rtp_thread_udp(void *arg)
     }
     
     while(1) {
-        fd_set rfds;
-        struct timeval tv;
-         /* Check if we are still running and process callbacks */
-        if (raop_rtp_process_events(raop_rtp, NULL)) {
-            break;
+        if (raop_rtp_process_events(raop_rtp, NULL)) break;
+        int ready = worker_wait(&raop_rtp->wake, raop_rtp->csock, raop_rtp->dsock, -1);
+        if (ready == -1) {
+            worker_wake_drain(&raop_rtp->wake);
+            continue; // Recheck Stop and queued control events before reading audio.
         }
-
-        /* Set timeout value to 5ms */
-        tv.tv_sec = 0;
-        tv.tv_usec = 5000;
-
-        /* Get the correct nfds value */
-        int nfds = raop_rtp->csock+1;
-        if (raop_rtp->dsock >= nfds)
-            nfds = raop_rtp->dsock+1;
-
-        /* Set rfds and call select */
-        FD_ZERO(&rfds);
-        FD_SET(raop_rtp->csock, &rfds);
-        FD_SET(raop_rtp->dsock, &rfds);
-
-        int ret = select(nfds, &rfds, NULL, NULL, &tv);
-        if (ret == 0) {
-            /* Timeout happened */
-            continue;
-        } else if (ret == -1) {
-            int sock_err = SOCKET_GET_ERROR();
-            logger_log(raop_rtp->logger, LOGGER_ERR,
-                       "raop_rtp error in select %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
-            break;
-        }
-
-        if (FD_ISSET(raop_rtp->csock, &rfds)) {
+        if (ready < 0) break;
+        if (ready & 1) {
             if (got_remote_control_saddr== false) {
                 saddrlen = sizeof(saddr);
                 packetlen = recvfrom(raop_rtp->csock, (char *) packet, sizeof(packet), 0,
@@ -486,6 +465,7 @@ raop_rtp_thread_udp(void *arg)
                            "raop_rtp error in recvfrom  %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
                 continue;
             }
+            if (packetlen < 2) continue;
             int type_c = packet[1] & ~0x80;
             logger_log(raop_rtp->logger, LOGGER_DEBUG, "\nraop_rtp type_c 0x%02x, packetlen = %d", type_c, packetlen);
 
@@ -583,7 +563,7 @@ raop_rtp_thread_udp(void *arg)
          * so its dequeuing should be delayed until the first rtp sync has occurred */
 
 
-        if (FD_ISSET(raop_rtp->dsock, &rfds)) {
+        if (ready & 2) {
             if (!raop_rtp->initial_sync && !video_arrival_offset) {
                 video_arrival_offset = raop_ntp_get_video_arrival_offset(raop_rtp->ntp);
             }
@@ -598,6 +578,7 @@ raop_rtp_thread_udp(void *arg)
             packetlen = kernel_timestamp_session_recv(raop_rtp->rtp_session_dsock, (char *) packet, sizeof(packet),
                                                       NULL, NULL, &recv_time_kernel, &recv_time_clock);
 
+            if (packetlen < 2) continue;
             if (packetlen < 12)  {
                 if (logger_debug) {
                     char *str = utils_data_to_string(packet, packetlen, 16);
@@ -721,6 +702,7 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
     *control_lport = raop_rtp->control_lport;
     *data_lport = raop_rtp->data_lport;
     /* Create the thread and initialize running values */
+    worker_wake_drain(&raop_rtp->wake);
     raop_rtp->running = 1;
     raop_rtp->joined = 0;
 
@@ -743,6 +725,7 @@ raop_rtp_set_volume(raop_rtp_t *raop_rtp, float volume)
     MUTEX_LOCK(raop_rtp->run_mutex);
     raop_rtp->volume = volume;
     raop_rtp->volume_changed = 1;
+    worker_wake_signal(&raop_rtp->wake);
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -765,6 +748,7 @@ raop_rtp_set_metadata(raop_rtp_t *raop_rtp, const char *data, int datalen)
     }
     raop_rtp->metadata = metadata;
     raop_rtp->metadata_len = datalen;
+    worker_wake_signal(&raop_rtp->wake);
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -782,8 +766,10 @@ raop_rtp_set_coverart(raop_rtp_t *raop_rtp, const char *data, int datalen)
 
     /* Set coverart in thread instead */
     MUTEX_LOCK(raop_rtp->run_mutex);
+    free(raop_rtp->coverart);
     raop_rtp->coverart = coverart;
     raop_rtp->coverart_len = datalen;
+    worker_wake_signal(&raop_rtp->wake);
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -806,6 +792,7 @@ raop_rtp_remote_control_id(raop_rtp_t *raop_rtp, const char *dacp_id, const char
       free(raop_rtp->active_remote_header);
     }
     raop_rtp->active_remote_header = strdup(active_remote_header);
+    worker_wake_signal(&raop_rtp->wake);
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -820,6 +807,7 @@ raop_rtp_set_progress(raop_rtp_t *raop_rtp, uint32_t start, uint32_t curr, uint3
     raop_rtp->progress_curr = curr;
     raop_rtp->progress_end = end;
     raop_rtp->progress_changed = 1;
+    worker_wake_signal(&raop_rtp->wake);
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -831,6 +819,7 @@ raop_rtp_flush(raop_rtp_t *raop_rtp, int next_seq)
     /* Call flush in thread instead */
     MUTEX_LOCK(raop_rtp->run_mutex);
     raop_rtp->flush = next_seq;
+    worker_wake_signal(&raop_rtp->wake);
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -847,6 +836,7 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
         return;
     }
     raop_rtp->running = 0;
+    worker_wake_signal(&raop_rtp->wake);
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 
     /* Join the thread */
@@ -859,6 +849,7 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
 
     if (raop_rtp->rtp_session_dsock) {
         kernel_timestamp_session_destroy(raop_rtp->rtp_session_dsock);
+        raop_rtp->rtp_session_dsock = NULL;
         raop_rtp->dsock = -1;
     } else if (raop_rtp->dsock != -1) {
         CLOSESOCKET(raop_rtp->dsock);

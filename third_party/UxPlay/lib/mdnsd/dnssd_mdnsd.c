@@ -237,6 +237,27 @@ dnssd_private_destroy(void *private)
     }
 }
 
+void dnssd_refresh_mirror(dnssd_t *receiver)
+{
+    if (!receiver || !receiver->dnssd_private) return;
+    dnssd_private_t *dns = receiver->dnssd_private;
+    mdnsd_refresh(dns->mdnsd);
+}
+
+/* Publish the matching AirPlay and RAOP endpoints together, including the first reply. */
+int dnssd_register_mirror(dnssd_t *receiver, unsigned short port)
+{
+    if (!receiver || !receiver->dnssd_private || !port ||
+        dnssd_build_airplay_txt(receiver) || dnssd_build_raop_txt(receiver)) return -1;
+    dnssd_private_t *dns = receiver->dnssd_private;
+    dns->airplay_port = dns->raop_port = port;
+    dns->airplay_registered = dns->raop_registered = 1;
+    dnssd_update_mdnsd(dns);
+    int ret = mdnsd_start(dns->mdnsd);
+    if (!ret) mdnsd_announce(dns->mdnsd, MDNSD_TTL_SERVICE);
+    return ret;
+}
+
 int
 dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
 {

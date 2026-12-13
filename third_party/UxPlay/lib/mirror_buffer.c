@@ -17,7 +17,6 @@
 
 #include "mirror_buffer.h"
 #include "raop_rtp.h"
-#include "raop_rtp.h"
 #include <stdint.h>
 #include "crypto.h"
 #include "compat.h"
@@ -92,34 +91,27 @@ mirror_buffer_init(logger_t *logger, const unsigned char *aeskey)
 }
 
 void mirror_buffer_decrypt(mirror_buffer_t *mirror_buffer, unsigned char* input, unsigned char* output, int inputLen) {
-    // Start decrypting
-    if (mirror_buffer->nextDecryptCount > 0) {//mirror_buffer->nextDecryptCount = 10
-        for (int i = 0; i < mirror_buffer->nextDecryptCount; i++) {
-            output[i] = (input[i] ^ mirror_buffer->og[(16 - mirror_buffer->nextDecryptCount) + i]);
-        }
+    if (inputLen <= 0) return;
+    // Consume a previous partial block without reading beyond a short packet.
+    int pending = mirror_buffer->nextDecryptCount;
+    int prefix = pending < inputLen ? pending : inputLen;
+    for (int i = 0; i < prefix; ++i) {
+        output[i] = input[i] ^ mirror_buffer->og[16 - pending + i];
     }
-    // Handling encrypted bytes
-    int encryptlen = ((inputLen - mirror_buffer->nextDecryptCount) / 16) * 16;
-    // Aes decryption
-    aes_ctr_start_fresh_block(mirror_buffer->aes_ctx);
-    aes_ctr_decrypt(mirror_buffer->aes_ctx, input + mirror_buffer->nextDecryptCount,
-                    input + mirror_buffer->nextDecryptCount, encryptlen);
-    // Copy to output
-    memcpy(output + mirror_buffer->nextDecryptCount, input + mirror_buffer->nextDecryptCount, encryptlen);
-    // int outputlength = mirror_buffer->nextDecryptCount + encryptlen;
-    // Processing remaining length
-    int restlen = (inputLen - mirror_buffer->nextDecryptCount) % 16;
-    int reststart = inputLen - restlen;
-    mirror_buffer->nextDecryptCount = 0;
-    if (restlen > 0) {
+    mirror_buffer->nextDecryptCount -= prefix;
+    if (prefix == inputLen) return;
+
+    // EVP supports exact in-place operation. Keep only the final partial keystream block.
+    int remaining = inputLen - prefix;
+    int whole = remaining - remaining % 16;
+    if (whole) aes_ctr_decrypt(mirror_buffer->aes_ctx, input + prefix, output + prefix, whole);
+    int tail = remaining - whole;
+    if (tail) {
         memset(mirror_buffer->og, 0, 16);
-        memcpy(mirror_buffer->og, input + reststart, restlen);
+        memcpy(mirror_buffer->og, input + prefix + whole, tail);
         aes_ctr_decrypt(mirror_buffer->aes_ctx, mirror_buffer->og, mirror_buffer->og, 16);
-        for (int j = 0; j < restlen; j++) {
-            output[reststart + j] = mirror_buffer->og[j];
-        }
-        //outputlength += restlen;
-        mirror_buffer->nextDecryptCount = 16 - restlen;// Difference 16-6=10 bytes
+        memcpy(output + prefix + whole, mirror_buffer->og, tail);
+        mirror_buffer->nextDecryptCount = 16 - tail;
     }
 }
 

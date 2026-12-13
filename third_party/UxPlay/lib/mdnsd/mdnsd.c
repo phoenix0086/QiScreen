@@ -23,7 +23,10 @@
 #endif
 
 #include "../compat.h"
+#include "../worker_wake.h"
+#include <time.h>
 #include "mdnsd.h"
+#include "announce_policy.h"
 
 #define MDNS_ADDR4 "224.0.0.251"
 #define MDNS_ADDR6 "ff02::fb"
@@ -67,6 +70,7 @@ struct mdnsd_s {
     int running;
     thread_handle_t thread;
     mutex_handle_t mutex;
+    worker_wake_t wake;
 };
 
 static int mdns_put_u8(mdns_packet_t *packet, unsigned int value)
@@ -418,7 +422,7 @@ static uint32_t mdns_get_default_ipv4(void)
     return addr;
 }
 
-static int mdns_get_default_ipv6(unsigned char addr[16], unsigned int *scope_id)
+static int mdns_get_default_ipv6(uint32_t ipv4, unsigned char addr[16], unsigned int *scope_id)
 {
 #ifdef WIN32
     (void) addr;
@@ -436,7 +440,18 @@ static int mdns_get_default_ipv6(unsigned char addr[16], unsigned int *scope_id)
         return 0;
     }
 
+    // Use the same LAN for A and AAAA when a device also has cellular or VPN adapters.
+    const char *lan = NULL;
+    for (ifa = ifaddr; ipv4 && ifa; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET &&
+            ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr == ipv4) {
+            lan = ifa->ifa_name;
+            break;
+        }
+    }
+
     for (ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+        if (lan && strcmp(lan, ifa->ifa_name)) continue;
         struct sockaddr_in6 *sin6;
         unsigned char *bytes;
 
@@ -913,60 +928,99 @@ static void mdns_handle_query(mdnsd_t *mdnsd, const unsigned char *bytes,
     MUTEX_UNLOCK(mdnsd->mutex);
 }
 
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* Only the worker changes live sockets. Keep the previous sockets until replacements
+ * are ready. The RTSP listener, pairing identity and media session stay untouched. */
+static int mdns_refresh_interfaces_locked(mdnsd_t *mdnsd, int force)
+{
+    uint32_t ipv4 = mdns_get_default_ipv4();
+    unsigned char ipv6[16] = {0};
+    unsigned int scope = 0;
+    mdns_get_default_ipv6(ipv4, ipv6, &scope);
+    if (!force && mdnsd->ipv4_addr == ipv4 && mdnsd->ipv6_scope_id == scope &&
+        !memcmp(mdnsd->ipv6_addr, ipv6, sizeof(ipv6)) &&
+        (!ipv4 || mdnsd->sock_fd4 >= 0) && (!scope || mdnsd->sock_fd6 >= 0)) return 0;
+
+    int fd4 = ipv4 ? mdns_open_socket4(ipv4) : -1;
+    int fd6 = scope ? mdns_open_socket6(scope) : -1;
+    if (fd4 < 0 && fd6 < 0) return 0;
+    if (mdnsd->sock_fd4 >= 0) CLOSESOCKET(mdnsd->sock_fd4);
+    if (mdnsd->sock_fd6 >= 0) CLOSESOCKET(mdnsd->sock_fd6);
+    mdnsd->sock_fd4 = fd4 < 0 ? -1 : fd4;
+    mdnsd->sock_fd6 = fd6 < 0 ? -1 : fd6;
+    mdnsd->ipv4_addr = ipv4;
+    mdnsd->ipv6_scope_id = scope;
+    memcpy(mdnsd->ipv6_addr, ipv6, sizeof(ipv6));
+    return 1;
+}
+
+void mdnsd_refresh(mdnsd_t *mdnsd)
+{
+    if (mdnsd) worker_wake_signal(&mdnsd->wake);
+}
+
 static THREAD_RETVAL mdns_thread(void *arg)
 {
     mdnsd_t *mdnsd = arg;
-
+    mdns_retry_t retry;
+    int64_t now = monotonic_ms();
+    mdns_retry_start(&retry, now);
+    int64_t check_at = now + 3000;
+    int force = 0;
     for (;;) {
-        fd_set rfds;
-        struct timeval tv;
-        int fd4;
-        int fd6;
-        int max_fd = -1;
-        int running;
-        int ret;
-
-        MUTEX_LOCK(mdnsd->mutex);
-        fd4 = mdnsd->sock_fd4;
-        fd6 = mdnsd->sock_fd6;
-        running = mdnsd->running;
-        MUTEX_UNLOCK(mdnsd->mutex);
-
-        if (!running || (fd4 == -1 && fd6 == -1)) {
-            break;
-        }
-
-        FD_ZERO(&rfds);
-        if (fd4 != -1) {
-            FD_SET(fd4, &rfds);
-            max_fd = fd4;
-        }
-        if (fd6 != -1) {
-            FD_SET(fd6, &rfds);
-            if (fd6 > max_fd) {
-                max_fd = fd6;
+        now = monotonic_ms();
+        if (force || now >= check_at || (retry.next_ms && now >= retry.next_ms)) {
+            MUTEX_LOCK(mdnsd->mutex);
+            if (!mdnsd->running) {
+                MUTEX_UNLOCK(mdnsd->mutex);
+                break;
             }
+            int changed = 0;
+            if (force || now >= check_at) {
+                changed = mdns_refresh_interfaces_locked(mdnsd, force);
+                // Check local interface state without sending periodic network queries.
+                check_at = now + 15000;
+            }
+            if (force || changed) {
+                mdns_retry_start(&retry, now);
+                mdns_announce_locked(mdnsd, MDNSD_TTL_SERVICE);
+            } else if (mdns_retry_due(&retry, now)) {
+                mdns_announce_locked(mdnsd, MDNSD_TTL_SERVICE);
+            }
+            MUTEX_UNLOCK(mdnsd->mutex);
+            force = 0;
         }
-        tv.tv_sec = 0;
-        tv.tv_usec = 250000;
-
-        ret = select(max_fd + 1, &rfds, NULL, NULL, &tv);
-        if (ret > 0 && fd4 != -1 && FD_ISSET(fd4, &rfds)) {
+        const int fd4 = mdnsd->sock_fd4, fd6 = mdnsd->sock_fd6;
+        int64_t deadline = retry.next_ms && retry.next_ms < check_at ? retry.next_ms : check_at;
+        int64_t remaining = deadline - monotonic_ms();
+        int ready = worker_wait(&mdnsd->wake, fd4, fd6, remaining > 0 ? (int)remaining : 0);
+        if (ready == -1) {
+            worker_wake_drain(&mdnsd->wake);
+            force = 1;  // Recheck running under the mutex before refreshing.
+            continue;
+        }
+        if (ready < 0) break;
+        if (ready & 1) {
             unsigned char buffer[MDNS_MAX_PACKET];
             struct sockaddr_in from;
             socklen_t from_len = sizeof(from);
-            int received = (int) recvfrom(fd4, (char *) buffer, sizeof(buffer), 0,
+            int received = (int) recvfrom(fd4, (char *) buffer, sizeof(buffer), MSG_DONTWAIT,
                                           (struct sockaddr *) &from, &from_len);
             if (received > 0) {
                 mdns_handle_query(mdnsd, buffer, (size_t) received,
                                   MDNS_FAMILY_IPV4, &from, from.sin_port);
             }
         }
-        if (ret > 0 && fd6 != -1 && FD_ISSET(fd6, &rfds)) {
+        if (ready & 2) {
             unsigned char buffer[MDNS_MAX_PACKET];
             struct sockaddr_in6 from;
             socklen_t from_len = sizeof(from);
-            int received = (int) recvfrom(fd6, (char *) buffer, sizeof(buffer), 0,
+            int received = (int) recvfrom(fd6, (char *) buffer, sizeof(buffer), MSG_DONTWAIT,
                                           (struct sockaddr *) &from, &from_len);
             if (received > 0) {
                 mdns_handle_query(mdnsd, buffer, (size_t) received,
@@ -1005,6 +1059,7 @@ mdnsd_t *mdnsd_init(const char *host_name)
              host_name && *host_name ? host_name : "UxPlay.local");
     mdnsd->sock_fd4 = -1;
     mdnsd->sock_fd6 = -1;
+    if (worker_wake_init(&mdnsd->wake)) { free(mdnsd); return NULL; }
     MUTEX_CREATE(mdnsd->mutex);
     return mdnsd;
 }
@@ -1016,6 +1071,7 @@ void mdnsd_destroy(mdnsd_t *mdnsd)
     }
 
     mdnsd_stop(mdnsd);
+    worker_wake_destroy(&mdnsd->wake);
     MUTEX_DESTROY(mdnsd->mutex);
     free(mdnsd);
 }
@@ -1036,7 +1092,7 @@ int mdnsd_start(mdnsd_t *mdnsd)
     int error6 = 0;
 
     mdnsd->ipv4_addr = mdns_get_default_ipv4();
-    mdns_get_default_ipv6(mdnsd->ipv6_addr, &mdnsd->ipv6_scope_id);
+    mdns_get_default_ipv6(mdnsd->ipv4_addr, mdnsd->ipv6_addr, &mdnsd->ipv6_scope_id);
 
     mdnsd->sock_fd4 = mdns_open_socket4(mdnsd->ipv4_addr);
     if (mdnsd->sock_fd4 < 0) {
@@ -1055,6 +1111,7 @@ int mdnsd_start(mdnsd_t *mdnsd)
         return error4 ? error4 : error6;
     }
 
+    worker_wake_drain(&mdnsd->wake);
     mdnsd->running = 1;
     THREAD_CREATE(mdnsd->thread, mdns_thread, mdnsd);
     if (!mdnsd->thread) {
@@ -1077,35 +1134,22 @@ int mdnsd_start(mdnsd_t *mdnsd)
 
 void mdnsd_stop(mdnsd_t *mdnsd)
 {
-    int fd4 = -1;
-    int fd6 = -1;
-    thread_handle_t thread = 0;
-
-    if (!mdnsd) {
+    if (!mdnsd) return;
+    MUTEX_LOCK(mdnsd->mutex);
+    if (!mdnsd->running) {
+        MUTEX_UNLOCK(mdnsd->mutex);
         return;
     }
-
-    MUTEX_LOCK(mdnsd->mutex);
-    if (mdnsd->running) {
-        mdnsd->running = 0;
-        fd4 = mdnsd->sock_fd4;
-        fd6 = mdnsd->sock_fd6;
-        thread = mdnsd->thread;
-        mdnsd->sock_fd4 = -1;
-        mdnsd->sock_fd6 = -1;
-        mdnsd->thread = 0;
-    }
+    mdnsd->running = 0;
+    worker_wake_signal(&mdnsd->wake);
     MUTEX_UNLOCK(mdnsd->mutex);
-
-    if (fd4 != -1) {
-        CLOSESOCKET(fd4);
-    }
-    if (fd6 != -1) {
-        CLOSESOCKET(fd6);
-    }
-    if (thread) {
-        THREAD_JOIN(thread);
-    }
+    THREAD_JOIN(mdnsd->thread);
+    MUTEX_LOCK(mdnsd->mutex);
+    if (mdnsd->sock_fd4 != -1) CLOSESOCKET(mdnsd->sock_fd4);
+    if (mdnsd->sock_fd6 != -1) CLOSESOCKET(mdnsd->sock_fd6);
+    mdnsd->sock_fd4 = mdnsd->sock_fd6 = -1;
+    mdnsd->thread = 0;
+    MUTEX_UNLOCK(mdnsd->mutex);
 }
 
 void mdnsd_set_services(mdnsd_t *mdnsd, const mdnsd_service_t *airplay,

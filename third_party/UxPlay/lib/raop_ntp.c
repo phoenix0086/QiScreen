@@ -28,6 +28,7 @@
 
 #include "raop.h"
 #include "threads.h"
+#include "worker_wake.h"
 #include "compat.h"
 #include "netutils.h"
 #include "byteutils.h"
@@ -64,8 +65,7 @@ struct raop_ntp_s {
     raop_callbacks_t callbacks;
     thread_handle_t thread;
     mutex_handle_t run_mutex;
-    mutex_handle_t wait_mutex;
-    cond_handle_t wait_cond;
+    worker_wake_t wake;
 
     raop_ntp_data_t data[RAOP_NTP_DATA_COUNT];
     int data_index;
@@ -95,7 +95,6 @@ struct raop_ntp_s {
     unsigned short timing_lport;
 
     timing_protocol_t time_protocol;
-    bool client_time_received;
 
     uint64_t video_arrival_offset;
   
@@ -338,8 +337,12 @@ ssize_t kernel_timestamp_session_recv(kernel_timestamp_session_t *session, char 
             struct cmsghdr *cmsg;
             for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
                 if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP) {
-                    struct timeval *tv_kernel = (struct timeval *)CMSG_DATA(cmsg);
-                    *recv_time_kernel = ((uint64_t)tv_kernel->tv_sec * SECOND_IN_NSECS) + (uint64_t)tv_kernel->tv_usec * USEC_IN_NSECS;
+                    // CMSG_DATA can have only four-byte alignment even on a 64-bit host.
+                    struct timeval tv_kernel;
+                    if (cmsg->cmsg_len < CMSG_LEN(sizeof(tv_kernel))) break;
+                    memcpy(&tv_kernel, CMSG_DATA(cmsg), sizeof(tv_kernel));
+                    *recv_time_kernel = ((uint64_t)tv_kernel.tv_sec * SECOND_IN_NSECS) +
+                                        (uint64_t)tv_kernel.tv_usec * USEC_IN_NSECS;
                     break;
                 }
             }
@@ -386,11 +389,16 @@ void kernel_timestamp_session_destroy(kernel_timestamp_session_t *ntp_session) {
 
 /* for use in syncing audio before a first rtp_sync */
 void raop_ntp_set_video_arrival_offset(raop_ntp_t* raop_ntp, const uint64_t *offset) {
+    MUTEX_LOCK(raop_ntp->sync_params_mutex);
     raop_ntp->video_arrival_offset = *offset;
+    MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
 }
 
 uint64_t raop_ntp_get_video_arrival_offset(raop_ntp_t* raop_ntp) {
-    return raop_ntp->video_arrival_offset;
+    MUTEX_LOCK(raop_ntp->sync_params_mutex);
+    uint64_t offset = raop_ntp->video_arrival_offset;
+    MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    return offset;
 }
 
 /*
@@ -446,7 +454,6 @@ raop_ntp_t *raop_ntp_init(logger_t *logger, raop_callbacks_t *callbacks, const c
     raop_ntp->logger = logger;
     memcpy(&raop_ntp->callbacks, callbacks, sizeof(raop_callbacks_t));    
     raop_ntp->timing_rport = timing_rport;
-    raop_ntp->client_time_received = false;
     raop_ntp->have_fixed_offset = false;
     raop_ntp->fixed_offset = 0ull;
     raop_ntp->kernel_timestamp_inconsistency_detected = false;
@@ -465,23 +472,8 @@ raop_ntp_t *raop_ntp_init(logger_t *logger, raop_callbacks_t *callbacks, const c
     raop_ntp->running = 0;
     raop_ntp->joined = 1;
 
-    raop_ntp->data_index = 0;
-    for (int i = 0; i < RAOP_NTP_DATA_COUNT; ++i) {
-        raop_ntp->data[i].offset     = 0ll;
-        raop_ntp->data[i].delay      = RAOP_NTP_MAX_DISP;
-        raop_ntp->data[i].dispersion = RAOP_NTP_MAX_DISP;
-        raop_ntp->data[i].time      = 0ull;
-        raop_ntp->data[i].t1_sent   = 0ull;
-        raop_ntp->data[i].t3_recv   = 0ull;
-    }
-
-
-    raop_ntp->is_synced = false;
-    raop_ntp->sync_offset = 0;
-
+    if (worker_wake_init(&raop_ntp->wake)) { free(raop_ntp); return NULL; }
     MUTEX_CREATE(raop_ntp->run_mutex);
-    MUTEX_CREATE(raop_ntp->wait_mutex);
-    COND_CREATE(raop_ntp->wait_cond);
     MUTEX_CREATE(raop_ntp->sync_params_mutex);
     return raop_ntp;
 }
@@ -492,8 +484,7 @@ raop_ntp_destroy(raop_ntp_t *raop_ntp)
     if (raop_ntp) {
         raop_ntp_stop(raop_ntp);
         MUTEX_DESTROY(raop_ntp->run_mutex);
-        MUTEX_DESTROY(raop_ntp->wait_mutex);
-        COND_DESTROY(raop_ntp->wait_cond);
+        worker_wake_destroy(&raop_ntp->wake);
         MUTEX_DESTROY(raop_ntp->sync_params_mutex);
         free(raop_ntp);
     }
@@ -586,7 +577,7 @@ raop_ntp_thread(void *arg) {
     int den = 1;
     for (int i = 0; i < RAOP_NTP_DATA_COUNT; i++) {
         den *= 2;
-        inverse_two_pow_n[i] /= ((double) den);
+        inverse_two_pow_n[i] = 1.0 / (double)den;
     }
     bool logger_debug = (logger_get_level(raop_ntp->logger) >= LOGGER_DEBUG);
     uint64_t recv_time = 0;
@@ -637,7 +628,9 @@ raop_ntp_thread(void *arg) {
             // Read response
             uint64_t recv_time_kernel;   // kernel recv timestamp in microsecs * USEC_IN_NSECS
             uint64_t recv_time_clock;    // userspace recv timestamp in microsecs * USEC_IN_NSECS
-            response_len = kernel_timestamp_session_recv(raop_ntp->ntp_session, (char *) response, sizeof(response),
+            int ready = worker_wait(&raop_ntp->wake, raop_ntp->tsock, -1, 300);
+            if (ready < 0) break;
+            response_len = !ready ? -1 : kernel_timestamp_session_recv(raop_ntp->ntp_session, (char *) response, sizeof(response),
                                                          NULL, NULL, &recv_time_kernel, &recv_time_clock);
             uint64_t localtime = raop_ntp_get_local_time();
 
@@ -665,7 +658,7 @@ raop_ntp_thread(void *arg) {
 
                 // Local timestamp of the client when the response message left the client  (should not equal t3_prev)
                 t3_raw = (q32_32_t) byteutils_get_long_be(response, 24);
-                byteutils_put_long_be(request, 8, (uint32_t) t3_raw);   //this is returned to client as client_ref
+                byteutils_put_long_be(request, 8, t3_raw);   //this is returned to client as client_ref
                 /* now adjust t3 to reset client epoch : don't include SECONDS_1900_TO_1970 */
                 t3 = raop_ntp_adjust_remote_timestamp_offset(raop_ntp, t3_raw, false);
 
@@ -836,20 +829,8 @@ raop_ntp_thread(void *arg) {
             }
         }
 
-        struct timespec wait_time;
-        MUTEX_LOCK(raop_ntp->wait_mutex);
-        clock_gettime(CLOCK_REALTIME, &wait_time);
-        if (ntpcount > (int) NTP_BURST_LIMIT) {
-            wait_time.tv_sec += 3;               // Sleep for 3 seconds
-        } else {
-            wait_time.tv_nsec += 250000000;   // Sleep for 0.25 seconds during initial NTP burst
-            if (wait_time.tv_nsec >= 1000000000LL) {
-                wait_time.tv_sec +=1;
-                wait_time.tv_nsec -= 1000000000LL;
-            }
-        }
-        pthread_cond_timedwait(&raop_ntp->wait_cond, &raop_ntp->wait_mutex, &wait_time);
-        MUTEX_UNLOCK(raop_ntp->wait_mutex);
+        // Same burst and steady intervals, with no lost signal between recv and sleep.
+        if (worker_wait(&raop_ntp->wake, -1, -1, ntpcount > NTP_BURST_LIMIT ? 3000 : 250) < 0) break;
         ntpcount = ntpcount > NTP_BURST_LIMIT ? NTP_BURST_LIMIT : ntpcount;
     }
 
@@ -892,6 +873,15 @@ raop_ntp_start(raop_ntp_t *raop_ntp, unsigned short *timing_lport)
     *timing_lport = raop_ntp->timing_lport;
 
     /* Create the thread and initialize running values */
+    MUTEX_LOCK(raop_ntp->sync_params_mutex);
+    raop_ntp->have_fixed_offset = false;
+    raop_ntp->is_synced = false;
+    raop_ntp->sync_offset = 0;
+    raop_ntp->sync_delay = 0;
+    raop_ntp->video_arrival_offset = 0;
+    memset(raop_ntp->data, 0, sizeof(raop_ntp->data));
+    MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    worker_wake_drain(&raop_ntp->wake);
     raop_ntp->running = 1;
     raop_ntp->joined = 0;
     
@@ -916,10 +906,7 @@ raop_ntp_stop(raop_ntp_t *raop_ntp)
 
     logger_log(raop_ntp->logger, LOGGER_DEBUG, "raop_ntp stopping time thread");
 
-    MUTEX_LOCK(raop_ntp->wait_mutex);
-    COND_SIGNAL(raop_ntp->wait_cond);
-    MUTEX_UNLOCK(raop_ntp->wait_mutex);
-
+    worker_wake_signal(&raop_ntp->wake);
     THREAD_JOIN(raop_ntp->thread);
 
     if (raop_ntp->ntp_session != NULL) {
@@ -980,12 +967,11 @@ uint64_t raop_ntp_get_local_time() {
  * Returns the current time in nano seconds according to the remote wall clock.
  */
 uint64_t raop_ntp_get_remote_time(raop_ntp_t *raop_ntp) {
-    if  (!raop_ntp->client_time_received) {
-        return 0;
-    }
     MUTEX_LOCK(raop_ntp->sync_params_mutex);
+    bool valid = raop_ntp->is_synced;
     int64_t offset = raop_ntp->sync_offset;
     MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    if (!valid) return 0;
     return (uint64_t) (((int64_t) raop_ntp_get_local_time()) + offset);
 }
 
@@ -993,12 +979,11 @@ uint64_t raop_ntp_get_remote_time(raop_ntp_t *raop_ntp) {
  * Returns the local wall clock time in nano seconds for the given point in remote clock time
  */
 uint64_t raop_ntp_convert_remote_time(raop_ntp_t *raop_ntp, uint64_t remote_time) {
-    if  (!raop_ntp->client_time_received) {
-        return 0;
-    }
     MUTEX_LOCK(raop_ntp->sync_params_mutex);
+    bool valid = raop_ntp->is_synced;
     int64_t offset = raop_ntp->sync_offset;
     MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    if (!valid) return 0;
     return (uint64_t) (((int64_t) remote_time) - offset);
 }
 
@@ -1006,39 +991,26 @@ uint64_t raop_ntp_convert_remote_time(raop_ntp_t *raop_ntp, uint64_t remote_time
  * Returns the remote wall clock time in nano seconds for the given point in local clock time
  */
 uint64_t raop_ntp_convert_local_time(raop_ntp_t *raop_ntp, uint64_t local_time) {
-    if  (!raop_ntp->client_time_received) {
-        return 0;
-    }
     MUTEX_LOCK(raop_ntp->sync_params_mutex);
+    bool valid = raop_ntp->is_synced;
     int64_t offset = raop_ntp->sync_offset;
     MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    if (!valid) return 0;
     return (uint64_t) (((int64_t) local_time) + offset);
 }
 
 // adjust a client raw timestamp by the fixed Q32.32 offset
 q32_32_t raop_ntp_adjust_remote_timestamp_offset(raop_ntp_t *raop_ntp, q32_32_t ntp_timestamp_raw, bool add_secs_1900_to_1970) {
-    int64_t timestamp = (int64_t) ntp_timestamp_raw;
-    if (add_secs_1900_to_1970) {
-        timestamp += ((int64_t) 2208988800ULL) << 32;
-    }
-    bool set_fixed_offset = false;
+    // Q32.32 uses unsigned modular arithmetic. All streams share the same epoch.
+    q32_32_t timestamp = ntp_timestamp_raw + (add_secs_1900_to_1970 ? RAOP_NTP_CLOCK_BASE : 0);
+    MUTEX_LOCK(raop_ntp->sync_params_mutex);
     if (!raop_ntp->have_fixed_offset) {
-        unsigned char request[8] = {0};
-        uint64_t local_time = raop_ntp_get_local_time();
-        byteutils_put_ntp_timestamp(request, 0, local_time);
-        q32_32_t local_ref_time = byteutils_get_long_be(request,0);      
-        int64_t fixed_offset = ((int64_t) local_ref_time) - timestamp;
-        MUTEX_LOCK(raop_ntp->sync_params_mutex);
-        if (!raop_ntp->have_fixed_offset) {
-            raop_ntp->fixed_offset = fixed_offset;
-            raop_ntp->have_fixed_offset = true;
-            set_fixed_offset = true;
-        }
-        MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
-        if (set_fixed_offset) { 
-            logger_log(raop_ntp->logger, LOGGER_DEBUG, "set fixed client NTP offset: %21"PRId64, raop_ntp->fixed_offset);
-        }
+        unsigned char request[8];
+        byteutils_put_ntp_timestamp(request, 0, raop_ntp_get_local_time());
+        raop_ntp->fixed_offset = byteutils_get_long_be(request, 0) - timestamp;
+        raop_ntp->have_fixed_offset = true;
     }
-    assert(raop_ntp->have_fixed_offset);
-    return (q32_32_t) (timestamp + raop_ntp->fixed_offset );
+    q32_32_t result = timestamp + raop_ntp->fixed_offset;
+    MUTEX_UNLOCK(raop_ntp->sync_params_mutex);
+    return result;
 }
