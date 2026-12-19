@@ -4,6 +4,7 @@ import { preferences } from '@kit.ArkData';
 import { privacyManager } from '@kit.AppGalleryKit';
 import { util } from '@kit.ArkTS';
 import receiver, { ReceiverStatus, ReceiverView } from 'libqiscreen.so';
+import { committedName, DEFAULT_RECEIVER_NAME, nameValidationHint, RECEIVER_NAME_LIMIT } from '../ReceiverName';
 
 interface DisplayPreset {
   label: string;
@@ -44,7 +45,7 @@ const GLASS_ACCENT: string = '#6EA8FF';
 @Entry
 @Component
 struct Index {
-  @State private deviceName: string = '栖屏';
+  @State private deviceName: string = DEFAULT_RECEIVER_NAME;
   @State private listening: boolean = false;
   @State private streaming: boolean = false;
   @State private ready: boolean = false;
@@ -156,8 +157,8 @@ struct Index {
       const lowLatency = values['lowLatency'];
       const highQuality = values['highQuality'];
       if (!this.pageActive) return;
-      this.deviceName = typeof name === 'string' ? name.trim().slice(0, 20) || '栖屏' : '栖屏';
-      this.nameHint = this.validateName(this.deviceName);
+      this.deviceName = typeof name === 'string' ? committedName(name) : DEFAULT_RECEIVER_NAME;
+      this.nameHint = nameValidationHint(this.deviceName);
       this.quality = typeof quality === 'number' && Number.isInteger(quality) && DISPLAY_PRESETS[quality] ? quality : 0;
       this.fpsIndex = fps === 0 ? 0 : 1;
       this.highQuality = highQuality === true;
@@ -278,17 +279,11 @@ struct Index {
     if (this.streaming) this.saveSettings();
   }
 
-  private validateName(value: string): string {
-    if (/[.\x00-\x1F\x7F]/.test(value)) return '请去掉英文句点或控制字符';
-    if (new util.TextEncoder().encodeInto(value).length > 50) return '名称过长，请缩短到 50 字节以内（约 16 个汉字）';
-    return '';
-  }
-
   private closeSettings(): void {
     this.showSettings = false;
     if (this.listening) return;
-    this.deviceName = this.deviceName.trim() || '栖屏';
-    this.nameHint = this.validateName(this.deviceName);
+    this.deviceName = committedName(this.deviceName);
+    this.nameHint = nameValidationHint(this.deviceName);
     if (!this.nameHint) {
       this.actionError = '';
       this.saveSettings();
@@ -343,8 +338,8 @@ struct Index {
         await receiver.stop();
         return;
       }
-      this.deviceName = this.deviceName.trim().slice(0, 20) || '栖屏';
-      this.nameHint = this.validateName(this.deviceName);
+      this.deviceName = committedName(this.deviceName);
+      this.nameHint = nameValidationHint(this.deviceName);
       if (this.nameHint) { this.showSettings = true; return; }
       const preset = DISPLAY_PRESETS[this.quality];
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -503,7 +498,7 @@ struct Index {
         Button('设置').id('receiverSettings').height(38).fontSize(14).fontWeight(FontWeight.Medium)
           .backgroundColor(ACCENT_SOFT).fontColor(ACCENT).enabled(!this.busy && this.settingsLoaded)
           .onClick(() => {
-            this.nameHint = this.validateName(this.deviceName);
+            this.nameHint = nameValidationHint(this.deviceName);
             this.showSettings = true;
           });
       }.width('100%');
@@ -618,11 +613,11 @@ struct Index {
           Text('可选 H.265，编码由 Mac 决定。4K 建议选 30 帧。')
             .fontSize(11).fontColor(MUTED);
           Text('设备名称').fontSize(13).fontColor(MUTED).fontWeight(FontWeight.Medium).width('100%');
-          TextInput({ text: this.deviceName, placeholder: '设备名称' }).maxLength(20).height(44)
+          TextInput({ text: this.deviceName, placeholder: '留空时使用“栖屏”' }).maxLength(RECEIVER_NAME_LIMIT).height(44)
             .backgroundColor(INSET).fontColor(INK).placeholderColor('#9AA3B8').borderRadius(10)
             .id('nameInput').onChange((value: string) => {
-              this.deviceName = value;
-              this.nameHint = this.validateName(value.trim());
+              this.deviceName = value ?? '';
+              this.nameHint = nameValidationHint(this.deviceName);
             });
           if (this.nameHint) { Text(this.nameHint).fontSize(12).fontColor(WARNING).width('100%'); }
           Row({ space: 10 }) {
